@@ -1,0 +1,23 @@
+{
+  "name": "@tikablo/server",
+  "version": "1.0.0",
+  "description": "Proximity voice chat signaling server (Hono + WebSocket)",
+  "keywords": [],
+  "license": "ISC",
+  "author": "",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.ts",
+    "dev": "node --watch src/server.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "@types/ws": "^8.18.2",
+    "hono": "^5.0.1",
+    "playwright": "^1.66.0",
+    "ws": "^8.23.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1"
+  }
+}

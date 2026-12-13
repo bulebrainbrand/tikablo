@@ -1,0 +1,22 @@
+﻿{
+  "name": "@tikablo/page",
+  "version": "1.0.0",
+  "description": "Browser proximity voice chat client (React)",
+  "keywords": [],
+  "license": "ISC",
+  "author": "",
+  "type": "module",
+  "scripts": {
+    "dev": "vp dev",
+    "build": "vp build",
+    "preview": "vp preview"
+  },
+  "dependencies": {
+    "hono": "^5.0.1"
+  },
+  "compilerOptions": {
+    "types": {
+      "@tikablo/server": "../server/src/server.ts"
+    }
+  }
+}

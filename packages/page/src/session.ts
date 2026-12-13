@@ -1,50 +1,50 @@
 /**
- * SFU との 1 つの RTCPeerConnection を扱う。
+ * 1 ペア分の RTCPeerConnection を扱う。
  *
- * サーバー（voice-room.ts）は「1 参加 = 1 セッション」で、最初の offer でマイクを
- * publish し、同じセッションへ tracks/new(remote) で他人の音声を pull する。
- * そのためブラウザも 1 つの PeerConnection で：
+ * フルメッシュなので、接続中の相手ごとに 1 つ作る。サーバーは
+ * 「誰と繋ぐか」「どちらが offer を作るか」を connect で指示し、
+ * offer / answer / ICE candidate を中継するだけ。
  *
- * - 参加時：マイクを受信なしのトランシーバで追加し、offer を作って送る
- * - 参加後：サーバーが SFU の offer を転送してきたら setRemoteDescription → createAnswer
- *   → setLocalDescription で応え、answer を返す（サーバーが renegotiate する）
- * - 受け取った音声トラックは event.transceiver.mid で識別する
- *
- * 参照: https://developers.cloudflare.com/realtime/sfu/get-started/connection-patterns/
+ * - マイクトラックは各 PeerConnection に追加する（offerer / answerer 共通）
+ * - offerer は createOffer して送る
+ * - answerer は offer を受けて createAnswer を返す
+ * - ICE は trickle。リモート SDP を適用する前に届いた candidate はバッファする
  */
 
 import type { SessionDescription } from "@tikablo/server/protocol";
-import { waitForIceGathering } from "./webrtc.ts";
 
-export type SessionHandlers = {
-  /** SFU から受け取った音声トラック（mid は受信トランシーバの mid） */
-  onTrack: (track: MediaStreamTrack, mid: string) => void;
-  onConnectionState: (state: RTCPeerConnectionState) => void;
+export type MeshHandlers = {
+  /** 相手から受け取った音声トラック */
+  onTrack: (track: MediaStreamTrack) => void;
+  /** 送信すべき ICE candidate（trickle） */
+  onIceCandidate: (candidate: RTCIceCandidateInit) => void;
+  onConnectionState?: (state: RTCPeerConnectionState) => void;
 };
 
-export class SfuPeer {
+export class MeshPeer {
   readonly #pc: RTCPeerConnection;
-  readonly #handlers: SessionHandlers;
-  readonly #seen = new WeakSet<MediaStreamTrack>();
-  /** mid が確定していない段階で届いたトラック */
-  readonly #pending: { track: MediaStreamTrack; mid: string | undefined }[] = [];
-  /** 接続が進んだときに未処理のトラックを再走査する */
-  #onProgress: (() => void) | undefined;
+  readonly #handlers: MeshHandlers;
+  /** リモート SDP 適用前に届いた candidate */
+  readonly #pendingCandidates: RTCIceCandidateInit[] = [];
+  #remoteDescriptionSet = false;
   #closed = false;
 
-  constructor(iceServers: RTCIceServer[], handlers: SessionHandlers) {
+  constructor(iceServers: RTCIceServer[], micTrack: MediaStreamTrack, handlers: MeshHandlers) {
     this.#handlers = handlers;
-    this.#pc = new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
+    this.#pc = new RTCPeerConnection({ iceServers });
+    this.#pc.addTrack(micTrack);
+
     this.#pc.addEventListener("track", (event) => {
-      const mid = event.transceiver.mid ?? undefined;
-      this.#deliver(event.track, mid);
-      // mid は接続が進むと確定する。確定したらもう一度走査する
-      this.#onProgress = () => this.#deliver(event.track, event.transceiver.mid ?? undefined);
+      if (this.#closed || event.track.kind !== "audio") return;
+      this.#handlers.onTrack(event.track);
     });
-    this.#pc.addEventListener("signalingstatechange", () => this.#onProgress?.());
+    this.#pc.addEventListener("icecandidate", (event) => {
+      if (this.#closed || event.candidate === null) return;
+      this.#handlers.onIceCandidate(event.candidate.toJSON());
+    });
     this.#pc.addEventListener("connectionstatechange", () => {
-      this.#onProgress?.();
-      this.#handlers.onConnectionState(this.#pc.connectionState);
+      if (this.#closed) return;
+      this.#handlers.onConnectionState?.(this.#pc.connectionState);
     });
   }
 
@@ -52,61 +52,65 @@ export class SfuPeer {
     return this.#pc;
   }
 
-  /** マイクを送信専用のトランシーバとして追加する（offer 作成前に呼ぶ） */
-  addMicrophone(track: MediaStreamTrack): RTCRtpTransceiver {
-    return this.#pc.addTransceiver(track, { direction: "sendonly" });
-  }
-
-  /** 参加用の offer。ICE 候補を集め終えてから返す */
-  async createJoinOffer(): Promise<SessionDescription> {
+  /** offerer 用。offer を作ってローカルに適用し、送信用の SDP を返す */
+  async createOffer(): Promise<SessionDescription> {
     await this.#pc.setLocalDescription(await this.#pc.createOffer());
-    await waitForIceGathering(this.#pc);
-    const local = this.#pc.localDescription;
-    if (local?.type !== "offer" || local.sdp.length === 0) {
-      throw new Error("ブラウザがオファーを生成できませんでした");
-    }
-    return { type: "offer", sdp: local.sdp };
+    return this.#localDescription("offer");
   }
 
-  /**
-   * join の offer に対する SFU の answer を適用する。
-   * これを忘れると have-local-offer のまま残り、次の再交渉 offer を受け取れない。
-   */
-  async acceptJoinAnswer(answer: SessionDescription): Promise<void> {
-    if (answer.type !== "answer") throw new Error("join の応答が answer ではありません");
-    if (this.#pc.signalingState !== "have-local-offer") {
-      throw new Error(`join の answer を適用できない状態です（${this.#pc.signalingState}）`);
-    }
-    await this.#pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
-  }
-
-  /** SFU の offer に応答し、サーバーへ返す answer を作る */
-  async answerSfuOffer(offer: SessionDescription): Promise<SessionDescription> {
-    if (offer.type !== "offer") throw new Error("SFU の再交渉が offer ではありません");
-    await this.#pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
+  /** answerer 用。offer を適用して answer を返す */
+  async handleOffer(offer: SessionDescription): Promise<SessionDescription> {
+    if (offer.type !== "offer") throw new Error("offer が必要です");
+    if (this.#closed) throw new Error("閉じた接続です");
+    await this.#applyRemote(offer);
     await this.#pc.setLocalDescription(await this.#pc.createAnswer());
-    // Cloudflare SFU は trickle ICE を受け取らないので、candidate を集め終えてから返す
-    await waitForIceGathering(this.#pc);
-    const local = this.#pc.localDescription;
-    if (local?.type !== "answer" || local.sdp.length === 0) {
-      throw new Error("ブラウザがアンサーを生成できませんでした");
-    }
-    return { type: "answer", sdp: local.sdp };
+    return this.#localDescription("answer");
   }
 
-  #deliver(track: MediaStreamTrack, mid: string | undefined): void {
-    if (this.#closed || this.#seen.has(track)) return;
-    if (mid === undefined) {
-      if (!this.#pending.some((item) => item.track === track)) this.#pending.push({ track, mid });
+  /** offerer 用。answer を適用する */
+  async handleAnswer(answer: SessionDescription): Promise<void> {
+    if (answer.type !== "answer") throw new Error("answer が必要です");
+    if (this.#closed) throw new Error("閉じた接続です");
+    await this.#applyRemote(answer);
+  }
+
+  /** trickle ICE。リモート SDP が未適用ならバッファする */
+  async handleCandidate(candidate: RTCIceCandidateInit): Promise<void> {
+    if (this.#closed) return;
+    if (!this.#remoteDescriptionSet) {
+      this.#pendingCandidates.push(candidate);
       return;
     }
-    this.#seen.add(track);
-    this.#handlers.onTrack(track, mid);
+    await this.#addCandidate(candidate);
   }
 
   close(): void {
+    if (this.#closed) return;
     this.#closed = true;
-    this.#onProgress = undefined;
+    this.#pendingCandidates.length = 0;
     this.#pc.close();
+  }
+
+  async #applyRemote(description: SessionDescription): Promise<void> {
+    await this.#pc.setRemoteDescription(description);
+    this.#remoteDescriptionSet = true;
+    const pending = this.#pendingCandidates.splice(0);
+    for (const candidate of pending) await this.#addCandidate(candidate);
+  }
+
+  async #addCandidate(candidate: RTCIceCandidateInit): Promise<void> {
+    try {
+      await this.#pc.addIceCandidate(candidate);
+    } catch {
+      // 世代の入れ替えなどで古くなった候補は無視してよい
+    }
+  }
+
+  #localDescription(type: SessionDescription["type"]): SessionDescription {
+    const local = this.#pc.localDescription;
+    if (local?.type !== type || local.sdp.length === 0) {
+      throw new Error(`ブラウザが ${type} を生成できませんでした`);
+    }
+    return { type, sdp: local.sdp };
   }
 }

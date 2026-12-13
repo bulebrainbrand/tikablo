@@ -1,5 +1,5 @@
 /**
- * 近接判定のルール。SFU や WebSocket に依存しない純関数だけを置く。
+ * 近接判定のルール。WebSocket に依存しない純関数だけを置く。
  *
  * - 聞き手 A が話し手 B の声を聞くには、両方向で近いことが必要（対称）。
  *   DS(A,B) <= PULL_DISTANCE かつ DS(B,A) <= PULL_DISTANCE。

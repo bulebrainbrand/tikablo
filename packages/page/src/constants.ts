@@ -16,7 +16,5 @@ export const MASTER_GAIN = 1;
 
 export const MAX_USER_NAME_LENGTH = 64;
 
+/** サーバーの /api/config が使えないときのフォールバック */
 export const STUN_URL = "stun:stun.cloudflare.com:3478";
-
-/** ICE 候補の収集を待つ上限（ms）。STUN が応答しない環境でも参加できるようにする */
-export const ICE_GATHERING_TIMEOUT_MS = 3_000;

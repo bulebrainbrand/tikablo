@@ -1,24 +1,31 @@
 /**
- * 近接ボイスチャットのブラウザ側。
+ * 近接ボイスチャットのブラウザ側（WebRTC フルメッシュ）。
  *
  * 流れ
  * 1. 参加ボタン（ユーザー操作）の中で AudioContext を作って resume し、マイクを取得
- * 2. WebSocket を開き、マイクを含む offer を join として送る
- * 3. joined を受け取ったら参加完了。以降サーバーから届く
- *    - subscriptions：聞いている相手と距離、受信 mid → 相手の対応
- *    - offer：SFU が新しい受信トラックを追加したので answer を返す
- *    に従って音量を距離で変える
+ * 2. WebSocket を開いて join を送る
+ * 3. サーバーが近接判定の結果を connect / disconnect として送ってくる
+ *    - connect：相手ごとに RTCPeerConnection を作る。小さい名前側が offerer
+ *    - offer / answer / candidate：サーバー経由でやり取りする
+ *    - disconnect：その PeerConnection を閉じる
+ * 4. 音声はブラウザ同士で直接流れる。距離だけサーバーから届くので、
+ *    相手の名前をキーに GainNode の音量を変える
  *
- * クライアントは購読を要求できない。誰を聞くかはサーバーが座標から決める。
+ * クライアントは「誰と繋ぐか」を要求できない。サーバーが座標から決める。
  */
 
-import type { ServerMessage } from "@tikablo/server/protocol";
+import type { IceServer, ServerMessage } from "@tikablo/server/protocol";
 import { VoiceOutput } from "./audio.ts";
 import { MAX_USER_NAME_LENGTH, STUN_URL } from "./constants.ts";
-import { SfuPeer } from "./session.ts";
+import { MeshPeer } from "./session.ts";
 import { render, type ViewState } from "./ui.ts";
 
-type Config = { sfuAppId: string; iceServers: { urls: string }[] };
+type Config = { iceServers: IceServer[] };
+
+type ActivePeer = {
+  generation: number;
+  session: MeshPeer;
+};
 
 const state: ViewState = {
   phase: "idle",
@@ -30,22 +37,24 @@ const state: ViewState = {
 };
 
 let socket: WebSocket | undefined;
-let peer: SfuPeer | undefined;
 let voice: VoiceOutput | undefined;
 let mic: MediaStream | undefined;
 let micTrack: MediaStreamTrack | undefined;
-/** 受信 mid → ユーザー名（サーバーが送ってくる） */
-const midToUser = new Map<string, string>();
-/** 受信 mid → 距離 */
-const midToDistance = new Map<string, number>();
-/** 受信 mid → 再生中のプレイヤー */
+let iceServers: RTCIceServer[] = [{ urls: STUN_URL }];
+
+/** 接続中の相手 → 世代と PeerConnection */
+const peers = new Map<string, ActivePeer>();
+/** 相手ごとの最後に見た世代（古い connect / signaling を無視する） */
+const lastGeneration = new Map<string, number>();
+/** 接続中の相手 → 距離（サーバーが送ってくる） */
+const peerDistances = new Map<string, number>();
+/** 音声を再生中の相手 */
 const playing = new Set<string>();
-/** 受信 mid → トラック（デバッグ表示用） */
+/** 相手 → 受信トラック（デバッグ表示用） */
 const receivedTracks = new Map<string, MediaStreamTrack>();
 
 type DebugInfo = {
-  mid: string;
-  user: string | undefined;
+  user: string;
   distance: number | undefined;
   track: MediaStreamTrack;
 };
@@ -53,18 +62,13 @@ const debugWindow = window as unknown as { __tikablo?: DebugInfo };
 
 /** 動作確認用（ブラウザの開発者ツール・smoke から受信状況を確認できるようにする） */
 const syncDebug = () => {
-  const mid = playing.values().next().value;
-  const track = mid === undefined ? undefined : receivedTracks.get(mid);
-  if (mid === undefined || track === undefined) {
+  const user = playing.values().next().value;
+  const track = user === undefined ? undefined : receivedTracks.get(user);
+  if (user === undefined || track === undefined) {
     delete debugWindow.__tikablo;
     return;
   }
-  debugWindow.__tikablo = {
-    mid,
-    user: midToUser.get(mid),
-    distance: midToDistance.get(mid),
-    track,
-  };
+  debugWindow.__tikablo = { user, distance: peerDistances.get(user), track };
 };
 
 const ui = render(state, {
@@ -86,8 +90,10 @@ const fail = (reason: string) => {
 const fetchConfig = async (): Promise<Config> => {
   const response = await fetch("/api/config");
   if (!response.ok) throw new Error(`設定を取得できませんでした（HTTP ${response.status}）`);
-  const config = (await response.json()) as Config;
-  return config;
+  const parsed = (await response.json()) as { iceServers?: unknown };
+  return {
+    iceServers: Array.isArray(parsed.iceServers) ? (parsed.iceServers as IceServer[]) : [],
+  };
 };
 
 const join = async (userName: string) => {
@@ -114,27 +120,12 @@ const join = async (userName: string) => {
     micTrack.enabled = !state.muted;
 
     const config = await fetchConfig();
-    const iceServers: RTCIceServer[] = config.iceServers.length
-      ? config.iceServers
-      : [{ urls: STUN_URL }];
-
-    peer = new SfuPeer(iceServers, {
-      onTrack: (track, mid) => attachTrack(track, mid),
-      onConnectionState: (connectionState) => {
-        if (connectionState === "failed")
-          fail("SFU との接続に失敗しました。もう一度参加してください");
-      },
-    });
-
-    const transceiver = peer.addMicrophone(micTrack);
-    const offer = await peer.createJoinOffer();
-    const mid = transceiver.mid;
-    if (!mid) throw new Error("マイクのトランシーバ mid を取得できませんでした");
+    iceServers = config.iceServers.length > 0 ? config.iceServers : [{ urls: STUN_URL }];
 
     socket = new WebSocket(
       `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`,
     );
-    // joined の answer 適用中に次の offer が走らないよう、メッセージを直列処理する
+    // offer / answer / candidate の処理順を保つ
     let handling = Promise.resolve();
     socket.addEventListener("message", (event) => {
       if (typeof event.data !== "string") return;
@@ -161,7 +152,7 @@ const join = async (userName: string) => {
       });
     });
 
-    socket.send(JSON.stringify({ type: "join", userName: name, sessionDescription: offer, mid }));
+    socket.send(JSON.stringify({ type: "join", userName: name }));
   } catch (error) {
     fail(error instanceof Error ? error.message : String(error));
   }
@@ -177,56 +168,49 @@ const handleMessage = async (raw: string) => {
   }
 
   switch (message.type) {
-    case "joined": {
-      const current = peer;
-      if (!current) break;
-      if (message.sessionDescription === undefined) {
-        fail("SFU の参加応答（answer）がありません。もう一度参加してください");
-        return;
-      }
-      try {
-        // これを忘れると have-local-offer のままになり、再交渉の offer を適用できない
-        await current.acceptJoinAnswer(message.sessionDescription);
-      } catch (error) {
-        fail(
-          `SFU の answer を適用できませんでした（${error instanceof Error ? error.message : String(error)}）`,
-        );
-        return;
-      }
+    case "joined":
       setState({ phase: "joined", message: undefined });
+      break;
+    case "connect":
+      await handleConnect(message.peer, message.generation, message.role);
+      break;
+    case "disconnect":
+      handleDisconnect(message.peer, message.generation);
+      break;
+    case "offer": {
+      const entry = peers.get(message.from);
+      if (!entry || entry.generation !== message.generation) break;
+      const answer = await entry.session.handleOffer(message.sessionDescription);
+      if (peers.get(message.from) !== entry) break;
+      send({
+        type: "answer",
+        to: message.from,
+        generation: message.generation,
+        sessionDescription: answer,
+      });
+      break;
+    }
+    case "answer": {
+      const entry = peers.get(message.from);
+      if (!entry || entry.generation !== message.generation) break;
+      await entry.session.handleAnswer(message.sessionDescription);
+      break;
+    }
+    case "candidate": {
+      const entry = peers.get(message.from);
+      if (!entry || entry.generation !== message.generation) break;
+      await entry.session.handleCandidate(message.candidate);
       break;
     }
     case "subscriptions": {
-      midToUser.clear();
-      for (const [mid, user] of Object.entries(message.mids)) midToUser.set(mid, user);
-      midToDistance.clear();
-      for (const { user, distance } of message.subscriptions) {
-        // 同じ相手が複数の mid を持つことはないが、念のため距離はユーザー単位で持つ
-        for (const [mid, owner] of midToUser) if (owner === user) midToDistance.set(mid, distance);
+      peerDistances.clear();
+      for (const { user, distance } of message.subscriptions) peerDistances.set(user, distance);
+      // サーバーが「接続中」と言っていない相手の音は止める
+      for (const peer of Array.from(playing)) {
+        if (!peerDistances.has(peer)) removePeerAudio(peer);
       }
-      // 購読が切れた相手の音は止める
-      for (const mid of Array.from(playing)) {
-        if (!midToUser.has(mid)) {
-          voice?.remove(mid);
-          playing.delete(mid);
-          receivedTracks.delete(mid);
-        }
-      }
-      for (const mid of playing) voice?.setDistance(mid, midToDistance.get(mid) ?? 0);
+      for (const peer of playing) voice?.setDistance(peer, peerDistances.get(peer) ?? 0);
       refreshPlayers();
-      break;
-    }
-    case "offer": {
-      const current = peer;
-      if (!current) break;
-      try {
-        const answer = await current.answerSfuOffer(message.sessionDescription);
-        send({ type: "answer", id: message.id, sessionDescription: answer });
-      } catch (error) {
-        fail(
-          `SFU の offer に応答できませんでした（${error instanceof Error ? error.message : String(error)}）`,
-        );
-      }
       break;
     }
     case "error":
@@ -235,21 +219,85 @@ const handleMessage = async (raw: string) => {
   }
 };
 
-/** 受信トラックを距離に応じた音量で再生する */
-const attachTrack = (track: MediaStreamTrack, mid: string) => {
-  if (!voice || track.kind !== "audio") return;
-  voice.add(mid, new MediaStream([track]), midToUser.get(mid) ?? mid, midToDistance.get(mid) ?? 0);
-  receivedTracks.set(mid, track);
-  playing.add(mid);
+/** connect：相手との PeerConnection を作る（既存があれば新しい世代で置き換える） */
+const handleConnect = async (peer: string, generation: number, role: "offerer" | "answerer") => {
+  const track = micTrack;
+  if (!track) throw new Error("マイクがありません");
+
+  // 古い connect が遅れて届いても、新しい接続を壊さない
+  const previous = lastGeneration.get(peer) ?? 0;
+  if (generation <= previous) return;
+  lastGeneration.set(peer, generation);
+
+  const existing = peers.get(peer);
+  if (existing) {
+    existing.session.close();
+    peers.delete(peer);
+    removePeerAudio(peer);
+  }
+
+  const entry: ActivePeer = {
+    generation,
+    session: undefined as unknown as MeshPeer,
+  };
+  const session = new MeshPeer(iceServers, track, {
+    onTrack: (remote) => attachTrack(peer, remote, entry),
+    onIceCandidate: (candidate) => {
+      if (peers.get(peer) !== entry) return;
+      send({ type: "candidate", to: peer, generation, candidate });
+    },
+    onConnectionState: (connectionState) => {
+      if (peers.get(peer) !== entry) return;
+      if (connectionState === "failed") {
+        setState({ message: `${peer} との接続に失敗しました` });
+      }
+    },
+  });
+  entry.session = session;
+  peers.set(peer, entry);
+
+  if (role === "offerer") {
+    const offer = await session.createOffer();
+    if (peers.get(peer) !== entry) return;
+    send({ type: "offer", to: peer, generation, sessionDescription: offer });
+  }
   refreshPlayers();
+};
+
+/** disconnect：世代が一致するときだけ閉じる */
+const handleDisconnect = (peer: string, generation: number) => {
+  const previous = lastGeneration.get(peer) ?? 0;
+  if (generation < previous) return;
+  lastGeneration.set(peer, generation);
+
+  const entry = peers.get(peer);
+  if (!entry || entry.generation !== generation) return;
+  peers.delete(peer);
+  entry.session.close();
+  removePeerAudio(peer);
+  peerDistances.delete(peer);
+  refreshPlayers();
+};
+
+/** 受信トラックを距離に応じた音量で再生する（キーは相手のユーザー名） */
+const attachTrack = (peer: string, track: MediaStreamTrack, entry: ActivePeer) => {
+  if (!voice || track.kind !== "audio") return;
+  if (peers.get(peer) !== entry) return;
+  voice.add(peer, new MediaStream([track]), peer, peerDistances.get(peer) ?? 0);
+  receivedTracks.set(peer, track);
+  playing.add(peer);
+  refreshPlayers();
+};
+
+const removePeerAudio = (peer: string) => {
+  voice?.remove(peer);
+  playing.delete(peer);
+  receivedTracks.delete(peer);
 };
 
 const refreshPlayers = () => {
   const players = [...playing]
-    .map((mid) => ({
-      user: midToUser.get(mid) ?? "（不明）",
-      distance: midToDistance.get(mid) ?? 0,
-    }))
+    .map((peer) => ({ user: peer, distance: peerDistances.get(peer) ?? 0 }))
     .sort((a, b) => a.distance - b.distance);
   setState({ players, audioState: voice?.context.state ?? "suspended" });
   syncDebug();
@@ -269,13 +317,13 @@ const teardown = () => {
   send({ type: "leave" });
   socket?.close();
   socket = undefined;
-  peer?.close();
-  peer = undefined;
+  for (const entry of peers.values()) entry.session.close();
+  peers.clear();
+  lastGeneration.clear();
+  peerDistances.clear();
   voice?.clear();
   playing.clear();
   receivedTracks.clear();
-  midToUser.clear();
-  midToDistance.clear();
   syncDebug();
   for (const track of mic?.getTracks() ?? []) track.stop();
   mic = undefined;

@@ -1,8 +1,8 @@
 # Bloxd 近接ボイスチャット
 
 Bloxd のロビーから取得した座標をもとに、近くにいる相手の声だけを聞けるボイスチャットです。
-音声は Cloudflare Realtime SFU（旧 Cloudflare Calls）で中継し、バックエンドは
-HTTP（設定・静的ファイル）と WebSocket（シグナリング）だけを扱います。メディアはバックエンドを通りません。
+音声はブラウザ同士の WebRTC（フルメッシュ）で直接流れ、バックエンドは HTTP（設定・静的ファイル）と
+WebSocket（近接判定・シグナリング）だけを扱います。メディアはバックエンドを通りません。
 
 ## 構成
 
@@ -10,34 +10,36 @@ HTTP（設定・静的ファイル）と WebSocket（シグナリング）だけ
 Bloxd ロビー（Playwright）
         │ 50ms ごとに座標 JSON
         ▼
-packages/server
-  index.ts     座標の取得
-  server.ts    Hono + @hono/node-server の起動
-  voice-room.ts 近接判定・pull / close・再交渉の制御
-  app.ts       /api/config, /ws, 静的ファイル
-        │ HTTPS（App Secret）
+packages/server（Hono + @hono/node-server）
+  index.ts       座標の取得
+  server.ts      起動・環境変数・ICE サーバーの設定
+  voice-room.ts  近接判定・許可ペア・シグナリング中継
+  app.ts         /api/config, /ws, 静的ファイル
+        │ WebSocket（シグナリングのみ）
         ▼
-Cloudflare Realtime SFU ◀──── WebRTC（音声）────▶ ブラウザ
-        ▲
-        └── cloudflared（HTTP / WebSocket のみ。メディアは通りません）
+cloudflared（HTTP / WebSocket のみ）
+        │
+   ブラウザ A ◀──── WebRTC（音声、P2P 直結）────▶ ブラウザ B
 ```
 
 - 1 サーバー = 1 ルーム。ルームの作成・選択はありません。
 - 参加者の識別子は Bloxd のユーザー名です。
-- 誰の声を聞くかはサーバーだけが決めます。クライアントから購読を要求することはできません。
-- 距離が 32 以下になったペアを pull し、36 を超えると close します（ヒステリシス）。
-  座標が届いていないユーザーは誰も購読せず、誰からも購読されません。
-- クライアントへ送るのは「購読中の相手との距離」と「受信 mid → ユーザー名」だけです。
-  他人の座標そのものは送りません。
+- 誰と繋ぐかはサーバーだけが決めます。クライアントから接続を要求することはできません。
+- 距離が 32 以下になったペアを接続し、36 を超えると切断します（ヒステリシス）。
+  座標が届いていないユーザーは誰とも繋がらず、誰からも繋がれません。
+- 接続中のペアごとに `RTCPeerConnection` を 1 本作ります。音声はブラウザ同士で直接流れます。
+- クライアントへ送るのは「接続中の相手との距離」だけです。他人の座標そのものは送りません。
+- ペアを許可するたびに世代番号を付け、古い世代の offer / answer / ICE candidate は
+  サーバーとクライアントの両方で無視します。
 
 ## 必要なもの
 
 - Node.js 24 以降
 - [Vite+](https://viteplus.dev/)（`vp` / `vpx` コマンド）
-- Cloudflare Realtime SFU の App ID / App Secret
 - 座標を読み取るための Bloxd のロビー URL（`packages/server/src/index.ts` の `LOBBY_URL`）
 - サーバー側で Bloxd のロビーを開く Chromium が動く環境（GUI あり）
 - 公開する場合は cloudflared
+- 対称 NAT などの環境で繋ぐ場合のみ TURN サーバー
 
 ## セットアップ
 
@@ -50,19 +52,26 @@ vp install
 PowerShell の例:
 
 ```powershell
-$env:SFU_APP_ID = "..."          # Cloudflare Realtime SFU の App ID
-$env:SFU_APP_SECRET = "..."      # App Secret（ブラウザには絶対に渡さない）
 $env:PORT = "8787"               # 省略時は 8787
+
+# 任意: 対称 NAT などで必要な場合だけ TURN を足す
+$env:TURN_URL = "turn:turn.example.com:3478"
+$env:TURN_USERNAME = "..."
+$env:TURN_CREDENTIAL = "..."
 ```
 
-| 変数                    | 既定値                               | 説明                                                         |
-| ----------------------- | ------------------------------------ | ------------------------------------------------------------ |
-| `SFU_APP_ID`            | （必須）                             | SFU の App ID                                                |
-| `SFU_APP_SECRET`        | （必須）                             | SFU の App Secret。サーバープロセス内だけで使う              |
-| `PORT`                  | `8787`                               | HTTP / WebSocket の待ち受けポート                            |
-| `STATIC_DIR`            | `packages/page/dist`                 | ブラウザ用ビルドの場所                                       |
-| `SFU_BASE_URL`          | `https://rtc.live.cloudflare.com/v1` | SFU API のベース URL                                         |
-| `POSITION_HEARTBEAT_MS` | `30000`                              | この時間座標が届かないユーザーを購読対象外にする（0 で無効） |
+| 変数                    | 既定値               | 説明                                                            |
+| ----------------------- | -------------------- | --------------------------------------------------------------- |
+| `PORT`                  | `8787`               | HTTP / WebSocket の待ち受けポート                               |
+| `STATIC_DIR`            | `packages/page/dist` | ブラウザ用ビルドの場所                                          |
+| `POSITION_HEARTBEAT_MS` | `30000`              | この時間座標が届かないユーザーを誰とも繋がない（0 で無効）      |
+| `TURN_URL`              | （なし）             | TURN の URL。カンマ区切りで複数指定できる。未設定なら STUN のみ |
+| `TURN_USERNAME`         | （なし）             | TURN のユーザー名（任意）                                       |
+| `TURN_CREDENTIAL`       | （なし）             | TURN のクレデンシャル（任意）。`/api/config` でブラウザへ渡る   |
+
+既定の ICE サーバーは `stun:stun.cloudflare.com:3478` だけです。
+TURN のクレデンシャルはブラウザが TURN に接続するために必要なので、`/api/config` で公開されます。
+本番では短期間だけ有効な資格情報を発行することを推奨します。
 
 ### ビルドと起動
 
@@ -88,37 +97,49 @@ cloudflared tunnel --url http://localhost:8787
 ```
 
 表示された `https://....trycloudflare.com` を Bloxd の参加者に共有します。
-cloudflared が通すのは HTTP と WebSocket だけです。音声はブラウザと SFU の間の
-WebRTC（STUN: `stun.cloudflare.com:3478`）で直接流れます。
+cloudflared が通すのは HTTP と WebSocket だけです。音声はブラウザ同士の WebRTC で直接流れます。
 
-> STUN のみを使うため、対称 NAT などでは接続できないことがあります。
-> その場合は TURN を追加してください（`packages/server/src/server.ts` の `ICE_SERVERS`）。
+> STUN だけでは、対称 NAT の組み合わせなどで接続できないことがあります。
+> その場合は TURN を設定してください（`TURN_URL` / `TURN_USERNAME` / `TURN_CREDENTIAL`）。
 
 ## 動作の流れ
 
 1. 参加ボタンのクリック内で `AudioContext` を `resume` し、マイクを取得します。
-2. ブラウザがマイクを含む offer を作り、ICE 候補を集め終えてから WebSocket で送ります。
-3. サーバーが `sessions/new` → `tracks/new(local)` を呼び、SFU の answer を `joined` として返します。
-   ブラウザはこの answer を `setRemoteDescription` してから、以降の再交渉 offer を処理します。
-4. 座標が近いペアについて、聞き手セッションへ `tracks/new(remote)` を 1 リクエストにまとめて送ります。
-   SFU が offer を返したら WebSocket でブラウザへ転送し、answer を `renegotiate` に渡します。
-5. 受信した音声トラックは `GainNode` を通し、距離 2 以下で 1、32 で 0 になるよう
-   `setTargetAtTime` で滑らかに音量を変えます。Chrome 対策として muted の `<audio>` にも
-   同じ `MediaStream` を繋ぎます。
-6. 距離が 36 を超えたら `tracks/close`（`force: true`）で購読を閉じます。
+2. ブラウザが WebSocket で `join` を送り、サーバーが `joined` を返します。
+3. サーバーは 50ms ごとの座標から近接ペアを計算します。近いペアには両者へ
+   `connect`（相手の名前・役割・世代番号）を送ります。ユーザー名が辞書順で小さい側が
+   offerer になります。
+4. offerer が offer を作り、answerer が answer を返します。ICE candidate は
+   trickle で WebSocket 経由で中継されます。サーバーは許可ペアの当事者からの
+   シグナリングだけを中継し、`from` は接続から付与します。
+5. 音声はブラウザ同士で直接流れます。受信した音声トラックは `GainNode` を通し、
+   距離 2 以下で 1、32 で 0 になるよう `setTargetAtTime` で滑らかに音量を変えます。
+   Chrome 対策として muted の `<audio>` にも同じ `MediaStream` を繋ぎます。
+6. 距離が 36 を超えた、座標が届かなくなった、退出した、などの場合は両者へ
+   `disconnect` を送り、クライアントはその `RTCPeerConnection` を閉じます。
 
-SFU のセッションには秒間 50 リクエストの制限があるため、同じセッションへの変更は
-1 バッチ（`tracks/new` 最大 1 回 + `tracks/close` 最大 1 回）にまとめています。
-SDP の再交渉中は次の変更を送らず、answer を受理してから続きを処理します。
+同じペアで `disconnect` → `connect` が起きても、世代番号が変わるため古い接続の
+offer / answer / candidate は処理されません。
+
+## セキュリティと制約
+
+- サーバーは「許可ペアの当事者」からのシグナリングだけを中継し、SDP と ICE candidate には
+  サイズ上限を設けています。クライアントが `from` を偽装しても、サーバーは接続のユーザー名を使います。
+- **一度接続が成立すると、改造クライアントは `disconnect` を無視して通話を続けられます。**
+  P2P の音声はサーバーを通らないため、サーバーが確立済みの音声を強制停止する手段はありません。
+  サーバーが制御できるのは、新しいペアを許可するかどうかと、シグナリングを中継するかどうかです。
+- 対称 NAT などでは STUN だけでは接続できないため、TURN が必要です。
+- cloudflared は HTTP / WebSocket のみを通します。TURN を使う場合は、ブラウザから TURN サーバーへ
+  直接到達できる必要があります。
 
 ## 確認
 
 ```bash
-vp test    # 近接判定・SFU クライアント・VoiceRoom のテスト
+vp test    # 近接判定・プロトコル・VoiceRoom・ICE 設定のテスト
 vp check   # 整形・lint・型チェック
 ```
 
-ブラウザを含めた疎通確認（偽 SFU + 実サーバー + Chromium 2 体）:
+ブラウザを含めた疎通確認（実サーバー + Chromium 2 体、P2P 直結）:
 
 ```bash
 cd packages/page
@@ -127,8 +148,8 @@ cd ../..
 vpx packages/server/scripts/smoke/smoke.ts
 ```
 
-`ALL OK` と表示されれば、参加・双方向の購読・距離に応じた再生・離脱時の close まで
-通っています。実 SFU の App ID / Secret は使いません。
+`ALL OK` と表示されれば、参加・connect・offer / answer / trickle ICE・距離に応じた再生・
+離脱時の disconnect まで通っています。
 
 ## 主なファイル
 
@@ -136,10 +157,10 @@ vpx packages/server/scripts/smoke/smoke.ts
 | ----------------------------------- | ------------------------------------------------------ |
 | `packages/server/src/index.ts`      | Bloxd のロビーから 50ms ごとに座標を取得               |
 | `packages/server/src/server.ts`     | Hono サーバーの起動、環境変数、位置取得ループ          |
-| `packages/server/src/voice-room.ts` | 近接判定・購読・再交渉の本体                           |
-| `packages/server/src/sfu.ts`        | Cloudflare Realtime SFU の Connection API クライアント |
+| `packages/server/src/voice-room.ts` | 近接判定・許可ペア・シグナリング中継の本体             |
+| `packages/server/src/protocol.ts`   | WebSocket メッセージの型・検証・サイズ上限             |
 | `packages/server/src/app.ts`        | `/api/config`、`/ws`、静的ファイル配信                 |
-| `packages/page/src/main.ts`         | 参加・WebSocket・受信トラックの表示                    |
-| `packages/page/src/session.ts`      | `RTCPeerConnection` と offer / answer                  |
+| `packages/page/src/main.ts`         | 参加・WebSocket・connect / disconnect・音声の表示      |
+| `packages/page/src/session.ts`      | 1 ペア分の `RTCPeerConnection` と offer / answer / ICE |
 | `packages/page/src/audio.ts`        | `GainNode` による距離音量                              |
-| `packages/server/scripts/smoke/`    | 偽 SFU とブラウザ 2 体の疎通確認                       |
+| `packages/server/scripts/smoke/`    | 実サーバーとブラウザ 2 体の疎通確認                    |

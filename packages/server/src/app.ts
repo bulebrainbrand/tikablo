@@ -1,24 +1,25 @@
 /**
  * Hono アプリ。HTTP と WebSocket だけを扱い、メディアは一切通さない。
  *
- * - GET /api/config : ブラウザに渡す公開設定（SFU の App ID / ICE サーバー）。
- *                     App Secret は返さない
+ * - GET /api/config : ブラウザに渡す公開設定（ICE サーバー）。
  * - GET /ws         : シグナリング用 WebSocket（WebSocket は @hono/node-server の
  *                     upgradeWebSocket で処理する。serve に noServer の wss を渡すこと）
  * - それ以外         : packages/page のビルド成果物（静的ファイル）
+ *
+ * WebSocket は近接判定の結果を connect / disconnect として送り、
+ * offer / answer / candidate を許可ペアの間だけで中継する。
  */
 
 import { readFile } from "node:fs/promises";
 import { extname, normalize, resolve, sep } from "node:path";
 import { Hono, type Context } from "hono";
 import { upgradeWebSocket } from "@hono/node-server";
-import { parseClientMessage, type ServerMessage } from "./protocol.ts";
+import { parseClientMessage, type IceServer, type ServerMessage } from "./protocol.ts";
 import type { VoiceRoom } from "./voice-room.ts";
 
 /** ブラウザへ渡してよい情報だけ */
 export type PublicConfig = {
-  sfuAppId: string;
-  iceServers: { urls: string }[];
+  iceServers: IceServer[];
 };
 
 export type AppOptions = {
@@ -80,8 +81,6 @@ export const createApp = ({ room, publicConfig, staticDir }: AppOptions) => {
       /** この接続のユーザー名（join 成功後） */
       let userName: string | undefined;
       let leaveStarted = false;
-      /** join の処理中か（同じ接続から二重に join させない） */
-      let joining = false;
 
       const send = (
         ws: { send(data: string): void; readyState: number },
@@ -97,12 +96,12 @@ export const createApp = ({ room, publicConfig, staticDir }: AppOptions) => {
         }
       };
 
-      const leave = async () => {
+      const leave = () => {
         if (leaveStarted || userName === undefined) return;
         leaveStarted = true;
         const name = userName;
         userName = undefined;
-        await room.leave(name);
+        room.leave(name);
       };
 
       return {
@@ -116,64 +115,56 @@ export const createApp = ({ room, publicConfig, staticDir }: AppOptions) => {
           const message = parsed.message;
 
           if (message.type === "join") {
-            if (userName !== undefined || joining) {
+            if (userName !== undefined) {
               send(ws, { type: "error", reason: "すでに参加しています" });
               return;
             }
-            joining = true;
-            const conn = { send: (m: ServerMessage) => send(ws, m) };
-            void (async () => {
-              try {
-                const joined = await room.join(
-                  message.userName,
-                  conn,
-                  message.sessionDescription,
-                  message.mid,
-                );
-                if (ws.readyState !== 1) {
-                  // 参加処理中に切断された
-                  await room.leave(joined.userName);
-                  return;
-                }
-                userName = joined.userName;
-                if (!send(ws, { type: "joined", ...joined })) {
-                  // joined を届けられないなら参加を成立させない
-                  await room.leave(joined.userName);
-                  return;
-                }
-                room.flushPendingOffers(joined.userName);
-              } catch (error) {
-                send(ws, {
-                  type: "error",
-                  reason: error instanceof Error ? error.message : "参加できませんでした",
-                });
-                ws.close(1008, "join failed");
-              } finally {
-                joining = false;
-              }
-            })();
-            return;
-          }
-
-          if (message.type === "answer") {
-            const name = userName;
-            if (name === undefined) {
-              send(ws, { type: "error", reason: "まだ参加していません" });
+            try {
+              room.join(message.userName, { send: (m) => send(ws, m) });
+            } catch (error) {
+              send(ws, {
+                type: "error",
+                reason: error instanceof Error ? error.message : "参加できませんでした",
+              });
+              ws.close(1008, "join failed");
               return;
             }
-            void room
-              .answer(name, message.id, message.sessionDescription)
-              .catch((error: unknown) => {
-                console.error(`renegotiate に失敗 (${name})`, error);
-              });
+            if (!send(ws, { type: "joined", userName: message.userName })) {
+              // joined を届けられないなら参加を成立させない
+              room.leave(message.userName);
+              return;
+            }
+            userName = message.userName;
+            // 同じ WebSocket で leave → join し直した場合も、close 時に退出させる
+            leaveStarted = false;
+            // joined より先に connect / 距離を送らない
+            room.activate(userName);
             return;
           }
 
-          // leave
-          void leave();
+          const name = userName;
+          if (name === undefined) {
+            send(ws, { type: "error", reason: "まだ参加していません" });
+            return;
+          }
+
+          switch (message.type) {
+            case "offer":
+              room.offer(name, message.to, message.generation, message.sessionDescription);
+              break;
+            case "answer":
+              room.answer(name, message.to, message.generation, message.sessionDescription);
+              break;
+            case "candidate":
+              room.candidate(name, message.to, message.generation, message.candidate);
+              break;
+            case "leave":
+              leave();
+              break;
+          }
         },
         onClose: () => {
-          void leave();
+          leave();
         },
         onError: (event) => {
           console.error("WebSocket エラー", event);

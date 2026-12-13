@@ -8,7 +8,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
 import { updatePositions } from "./server.ts";
-
+console.log("load");
 /** 座標の読み取り間隔（PoC の要件：50ms） */
 const POLL_INTERVAL_MS = 50;
 const LOBBY_URL = "https://bloxd.io/play/worlds?lobby=stark_ridge_686032";

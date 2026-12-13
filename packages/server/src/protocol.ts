@@ -2,66 +2,110 @@
  * ブラウザとバックエンドの WebSocket メッセージ（JSON テキスト）。
  * サーバー / クライアントの両方から import する。
  *
+ * WebRTC はフルメッシュ（1 ペア = 1 RTCPeerConnection）。サーバーは
+ * 近接判定とシグナリングの中継だけを行い、音声はブラウザ同士で直接流れる。
+ *
  * クライアント → サーバー
- * - join   ：ユーザー名、自分のマイクを含む offer、そのマイクトランシーバの mid
- * - answer ：SFU の offer に対する answer（id で対応付ける）
- * - leave  ：明示的な退出（省略しても WebSocket の切断で同じ扱い）
+ * - join      ：ユーザー名
+ * - offer     ：許可された相手への offer
+ * - answer    ：許可された相手への answer
+ * - candidate ：trickle ICE の候補
+ * - leave     ：明示的な退出（WebSocket の切断でも同じ扱い）
  *
  * サーバー → クライアント
- * - joined        ：参加完了（自分の sessionId / trackName と、publish の offer に対する
- *                    SFU の answer）。クライアントは最初にこの answer を適用する
- * - offer         ：SFU が返した offer。answer を作って返す
- * - subscriptions ：購読中の相手と「その相手との距離」、および受信 mid → 相手の対応。
- *                   他人の座標は一切送らない
- * - error         ：参加失敗・再交渉失敗などの理由
+ * - joined      ：参加完了
+ * - connect     ：このペアで接続を開始する。小さいユーザー名側が offerer
+ * - disconnect  ：このペアを閉じる（generation が一致するときだけ処理する）
+ * - offer / answer / candidate
+ *                 送信者は from（サーバーが接続から付与）。generation が古いものは無視する
+ * - subscriptions：接続中の相手とその距離だけ。座標そのものは送らない
+ * - error       ：参加失敗などの理由
  *
- * ICE 候補はサーバーを経由しない（cloudflared は HTTP / WebSocket のみを通す）。
- * STUN だけ使うため、対称 NAT などでは繋がらないことがある（必要なら TURN を足す）。
+ * 中継は「許可ペアの当事者」「現在の世代」の両方を満たすときだけ行う。
+ * クライアントが申告した from は使わない。
  */
 
 export type SessionDescription = { type: "offer"; sdp: string } | { type: "answer"; sdp: string };
 
+export type PeerRole = "offerer" | "answerer";
+
+/** /api/config で配る ICE サーバー（ブラウザの RTCIceServer と構造互換） */
+export type IceServer = {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+};
+
+/** JSON で運ぶ ICE 候補。RTCIceCandidateInit と構造互換 */
+export type IceCandidate = {
+  candidate: string;
+  sdpMid?: string | null;
+  sdpMLineIndex?: number | null;
+  usernameFragment?: string | null;
+};
+
 export type ClientMessage =
+  | { type: "join"; userName: string }
   | {
-      type: "join";
-      userName: string;
+      type: "offer";
+      to: string;
+      generation: number;
       sessionDescription: SessionDescription;
-      /** マイクを送っているトランシーバの mid */
-      mid: string;
     }
-  | { type: "answer"; id: number; sessionDescription: SessionDescription }
+  | {
+      type: "answer";
+      to: string;
+      generation: number;
+      sessionDescription: SessionDescription;
+    }
+  | {
+      type: "candidate";
+      to: string;
+      generation: number;
+      candidate: IceCandidate;
+    }
   | { type: "leave" };
 
 export type Subscription = {
-  /** 聞いている相手のユーザー名 */
+  /** 接続中の相手のユーザー名 */
   user: string;
   /** 自分との距離（3D ユークリッド） */
   distance: number;
 };
 
 export type ServerMessage =
+  | { type: "joined"; userName: string }
+  | { type: "connect"; peer: string; role: PeerRole; generation: number }
+  | { type: "disconnect"; peer: string; generation: number }
   | {
-      type: "joined";
-      userName: string;
-      sessionId: string;
-      trackName: string;
-      /**
-       * join で送った offer に対する SFU の answer。
-       * Cloudflare SFU の tracks/new(local) は answer を返すので、クライアントは
-       * 再交渉の offer を受け取る前にこれを setRemoteDescription する必要がある。
-       */
-      sessionDescription?: SessionDescription;
+      type: "offer";
+      from: string;
+      generation: number;
+      sessionDescription: SessionDescription;
     }
-  | { type: "offer"; id: number; sessionDescription: SessionDescription }
-  /**
-   * 購読中の相手とその距離。mid は「自分のセッションで受信するトラックの mid」で、
-   * SFU の offer で新しい受信トラックが増えるたびに、その mid と相手の対応が追加される。
-   * クライアントは track イベントの transceiver.mid と突き合わせて誰の声かを決める。
-   */
-  | { type: "subscriptions"; subscriptions: Subscription[]; mids: Record<string, string> }
+  | {
+      type: "answer";
+      from: string;
+      generation: number;
+      sessionDescription: SessionDescription;
+    }
+  | {
+      type: "candidate";
+      from: string;
+      generation: number;
+      candidate: IceCandidate;
+    }
+  /** 接続中の相手と距離だけ。mid の対応はない（音声は相手の名前で紐付ける） */
+  | { type: "subscriptions"; subscriptions: Subscription[] }
   | { type: "error"; reason: string };
 
 export const MAX_USER_NAME_LENGTH = 64;
+/** SDP の上限（1 メッセージあたり） */
+export const MAX_SDP_LENGTH = 16 * 1024;
+/** ICE candidate の candidate 文字列の上限 */
+export const MAX_CANDIDATE_LENGTH = 2 * 1024;
+const MAX_SDP_MID_LENGTH = 64;
+const MAX_USERNAME_FRAGMENT_LENGTH = 256;
 
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -70,7 +114,49 @@ export const isSessionDescription = (value: unknown): value is SessionDescriptio
   isRecord(value) &&
   (value.type === "offer" || value.type === "answer") &&
   typeof value.sdp === "string" &&
-  value.sdp.length > 0;
+  value.sdp.length > 0 &&
+  value.sdp.length <= MAX_SDP_LENGTH;
+
+const isValidGeneration = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+
+const isValidPeerName = (value: unknown): value is string =>
+  typeof value === "string" && value.length >= 1 && value.length <= MAX_USER_NAME_LENGTH;
+
+/** candidate の不要なフィールドを落としつつ検証する */
+const normalizeCandidate = (value: unknown): IceCandidate | undefined => {
+  if (!isRecord(value)) return undefined;
+  const { candidate, sdpMid, sdpMLineIndex, usernameFragment } = value;
+  if (
+    typeof candidate !== "string" ||
+    candidate.length === 0 ||
+    candidate.length > MAX_CANDIDATE_LENGTH
+  ) {
+    return undefined;
+  }
+  if (sdpMid !== undefined && sdpMid !== null) {
+    if (typeof sdpMid !== "string" || sdpMid.length > MAX_SDP_MID_LENGTH) return undefined;
+  }
+  if (sdpMLineIndex !== undefined && sdpMLineIndex !== null) {
+    if (typeof sdpMLineIndex !== "number" || !Number.isSafeInteger(sdpMLineIndex)) {
+      return undefined;
+    }
+    if (sdpMLineIndex < 0) return undefined;
+  }
+  if (usernameFragment !== undefined && usernameFragment !== null) {
+    if (
+      typeof usernameFragment !== "string" ||
+      usernameFragment.length > MAX_USERNAME_FRAGMENT_LENGTH
+    ) {
+      return undefined;
+    }
+  }
+  const normalized: IceCandidate = { candidate };
+  if (sdpMid !== undefined) normalized.sdpMid = sdpMid;
+  if (sdpMLineIndex !== undefined) normalized.sdpMLineIndex = sdpMLineIndex;
+  if (usernameFragment !== undefined) normalized.usernameFragment = usernameFragment;
+  return normalized;
+};
 
 export type ParseResult = { ok: true; message: ClientMessage } | { ok: false; reason: string };
 
@@ -86,34 +172,38 @@ export const parseClientMessage = (raw: string): ParseResult => {
 
   switch (value.type) {
     case "join": {
-      const { userName, sessionDescription, mid } = value;
+      const { userName } = value;
       const name = typeof userName === "string" ? userName.trim() : "";
       if (name.length === 0 || name.length > MAX_USER_NAME_LENGTH) {
         return { ok: false, reason: `userName は 1〜${MAX_USER_NAME_LENGTH} 文字にしてください` };
       }
-      if (!isSessionDescription(sessionDescription) || sessionDescription.type !== "offer") {
-        return { ok: false, reason: "sessionDescription に offer が必要です" };
-      }
-      if (typeof mid !== "string" || mid.length === 0 || mid.length > 32) {
-        return { ok: false, reason: "mid が必要です" };
+      return { ok: true, message: { type: "join", userName: name } };
+    }
+    case "offer":
+    case "answer": {
+      const { to, generation, sessionDescription } = value;
+      if (!isValidPeerName(to)) return { ok: false, reason: "宛先が不正です" };
+      if (!isValidGeneration(generation)) return { ok: false, reason: "generation が不正です" };
+      if (!isSessionDescription(sessionDescription) || sessionDescription.type !== value.type) {
+        return { ok: false, reason: `sessionDescription に ${value.type} が必要です` };
       }
       return {
         ok: true,
-        message: { type: "join", userName: name, sessionDescription, mid },
+        message: {
+          type: value.type,
+          to,
+          generation,
+          sessionDescription,
+        },
       };
     }
-    case "answer": {
-      const { id, sessionDescription } = value;
-      if (typeof id !== "number" || !Number.isSafeInteger(id)) {
-        return { ok: false, reason: "id が不正です" };
-      }
-      if (!isSessionDescription(sessionDescription) || sessionDescription.type !== "answer") {
-        return { ok: false, reason: "sessionDescription に answer が必要です" };
-      }
-      return {
-        ok: true,
-        message: { type: "answer", id, sessionDescription },
-      };
+    case "candidate": {
+      const { to, generation } = value;
+      if (!isValidPeerName(to)) return { ok: false, reason: "宛先が不正です" };
+      if (!isValidGeneration(generation)) return { ok: false, reason: "generation が不正です" };
+      const candidate = normalizeCandidate(value.candidate);
+      if (candidate === undefined) return { ok: false, reason: "candidate が不正です" };
+      return { ok: true, message: { type: "candidate", to, generation, candidate } };
     }
     case "leave":
       return { ok: true, message: { type: "leave" } };

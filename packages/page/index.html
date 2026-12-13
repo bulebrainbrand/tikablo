@@ -3,9 +3,177 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- favicon の 404 を避ける（外部ファイルは置かない） -->
+    <link rel="icon" href="data:," />
     <title>Bloxd 近接ボイス</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0f1115;
+        --panel: #181b22;
+        --border: #2a2f3a;
+        --text: #e7e9ee;
+        --muted: #9aa3b2;
+        --accent: #4f8cff;
+        --danger: #ff5c5c;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: radial-gradient(circle at 30% 20%, #1b2233, var(--bg) 60%);
+        color: var(--text);
+        font-family:
+          system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
+      }
+      main {
+        width: min(420px, 92vw);
+        padding: 28px;
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        background: var(--panel);
+        box-shadow: 0 20px 60px rgb(0 0 0 / 40%);
+      }
+      h1 {
+        margin: 0 0 4px;
+        font-size: 20px;
+      }
+      .lead {
+        margin: 0 0 20px;
+        color: var(--muted);
+        font-size: 13px;
+        line-height: 1.6;
+      }
+      label {
+        display: block;
+        margin-bottom: 6px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      input[type="text"] {
+        width: 100%;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: #10131a;
+        color: var(--text);
+        font-size: 15px;
+      }
+      input[type="text"]:focus {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+      button {
+        padding: 10px 14px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: #222733;
+        color: var(--text);
+        font-size: 14px;
+        cursor: pointer;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--accent);
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      #join-button {
+        width: 100%;
+        margin-top: 12px;
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+        font-weight: 600;
+      }
+      #mute-button[data-muted="true"] {
+        background: #4a1f22;
+        border-color: var(--danger);
+        color: #ffd6d6;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      .row > button {
+        flex: 1;
+      }
+      #status {
+        min-height: 1.4em;
+        margin: 14px 0 0;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      #status[data-kind="error"] {
+        color: var(--danger);
+      }
+      #stage h2 {
+        margin: 0 0 8px;
+        font-size: 15px;
+      }
+      #audio-state {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      ul#players {
+        list-style: none;
+        margin: 12px 0 0;
+        padding: 0;
+        display: grid;
+        gap: 6px;
+      }
+      #players li {
+        display: flex;
+        justify-content: space-between;
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        font-size: 14px;
+      }
+      #players li.empty {
+        justify-content: center;
+        color: var(--muted);
+        border-style: dashed;
+      }
+      .player-distance {
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+    </style>
   </head>
   <body>
+    <main>
+      <h1>Bloxd 近接ボイス</h1>
+      <p class="lead">
+        近くにいる人だけの声が聞こえます。誰の声が聞こえるかはサーバーが座標から決めます。
+      </p>
+
+      <div id="lobby">
+        <form id="join-form">
+          <label for="user-name">ユーザー名（Bloxd と同じ名前）</label>
+          <input id="user-name" type="text" autocomplete="off" maxlength="64" required />
+          <button id="join-button" type="submit">参加</button>
+        </form>
+      </div>
+
+      <div id="stage" hidden>
+        <h2>近くの声</h2>
+        <span id="audio-state">音声：停止中</span>
+        <ul id="players"></ul>
+        <div class="row">
+          <button id="mute-button" type="button" aria-pressed="false">ミュート</button>
+          <button id="leave-button" type="button">退出</button>
+        </div>
+      </div>
+
+      <p id="status" role="status" aria-live="polite"></p>
+    </main>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

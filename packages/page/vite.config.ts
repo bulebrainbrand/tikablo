@@ -1,15 +1,15 @@
 import { defineConfig } from "vite-plus";
 
-// テストの設定（`vp test` は packages/page の vite.config.ts を読む）。
-// テストはサーバー側のロジック（packages/server/src/**/*.test.ts）だけ。
+// `vp test` を packages/page から実行したときの設定。
+// テスト本体はサーバー側（packages/server/src/**/*.test.ts）に置いている。
 export default defineConfig({
   test: {
     include: ["../server/src/**/*.test.ts"],
     environment: "node",
-    // テストは packages/server 側の Vitest で実行する（import 先の解決をサーバーの package.json 基準にする）
+    // import 先の解決を packages/server の package.json 基準にする
     root: "../server",
-    // 既定の forks はテストごとに子プロセスを立てる。spawn が禁じられた環境でも動くよう
-    // worker_threads で回す
+    // 既定の forks はテストごとに子プロセスを立てる。spawn が禁じられた環境でも
+    // 動くよう worker_threads で回す
     pool: "threads",
   },
 });
